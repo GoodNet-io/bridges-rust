@@ -36,6 +36,8 @@ use std::ptr::NonNull;
 
 pub use goodnet_sys as sys;
 
+pub mod wire;
+
 // ─── Error type ──────────────────────────────────────────────────────────────
 
 /// Strongly-typed mirror of `gn_result_t`.

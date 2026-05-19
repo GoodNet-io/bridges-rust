@@ -111,6 +111,99 @@ escape hatch.
 
 ---
 
+## Custom payload formats
+
+`goodnet::wire::WireSchema` is the Rust mirror of the C++
+`gn::wire::WireSchema<T>` concept from `sdk/cpp/wire.hpp` — same
+shape, different syntax. A schema is a stateless unit struct
+that pins one typed payload at the wire level: a `MSG_ID` routing
+key, a fixed `SIZE`, and a `serialize` / `parse` pair.
+
+### Trait signature
+
+```rust
+pub trait WireSchema: 'static + Sized {
+    type Value;
+    const MSG_ID: u32;
+    const SIZE: usize;
+    fn serialize(v: &Self::Value, out: &mut [u8]);
+    fn parse(bytes: &[u8]) -> Option<Self::Value>;
+}
+```
+
+`parse` returns `Option<Value>` — `None` covers both
+length-mismatch and "right length, wrong contents". The caller
+decides whether that means "drop the frame" or "promote to
+`Error::WireDecode`" at the kernel boundary.
+
+The trait takes a caller-allocated `&mut [u8]` instead of
+returning `[u8; Self::SIZE]` because stable Rust cannot use an
+associated `const` as a return-array length without
+`generic_const_exprs`. Call sites recover the constexpr ergonomics
+by allocating the buffer themselves — the dimension stays a
+compile-time constant:
+
+```rust
+let mut buf = [0u8; MySchema::SIZE];
+```
+
+### Example: a 16-byte heartbeat
+
+```rust
+use goodnet::wire::{be, WireSchema};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Heartbeat {
+    timestamp_us: u64,
+    sequence:     u64,
+}
+
+struct HeartbeatSchema;
+
+impl WireSchema for HeartbeatSchema {
+    type Value = Heartbeat;
+    const MSG_ID: u32   = 0x0000_0001;
+    const SIZE:   usize = 16;
+
+    fn serialize(v: &Heartbeat, out: &mut [u8]) {
+        debug_assert_eq!(out.len(), Self::SIZE);
+        let (ts, seq) = out.split_at_mut(8);
+        be::write_u64(ts.try_into().unwrap(),  v.timestamp_us);
+        be::write_u64(seq.try_into().unwrap(), v.sequence);
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Heartbeat> {
+        if bytes.len() != Self::SIZE { return None; }
+        let timestamp_us = be::read_u64(&bytes[..8])?;
+        let sequence     = be::read_u64(&bytes[8..16])?;
+        Some(Heartbeat { timestamp_us, sequence })
+    }
+}
+```
+
+Encode:
+
+```rust
+let hb = Heartbeat { timestamp_us: 1_715_000_000_000_000, sequence: 42 };
+let mut buf = [0u8; HeartbeatSchema::SIZE];
+HeartbeatSchema::serialize(&hb, &mut buf);
+```
+
+Decode (the inverse):
+
+```rust
+let decoded: Heartbeat = HeartbeatSchema::parse(&buf)
+    .expect("frame round-trips its own serializer");
+```
+
+The `goodnet::wire::be` module covers the
+`{read,write}_u{16,32,64}` boilerplate most schemas need — network
+byte order throughout, matching the kernel wire format. See
+`bridges/rust/goodnet/tests/wire_example.rs` for the integration
+test that round-trips the schema above end-to-end.
+
+---
+
 ## Thread safety
 
 Default: `Core` is `!Send + !Sync`. The C ABI documents the kernel
